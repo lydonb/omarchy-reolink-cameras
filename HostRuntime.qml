@@ -24,6 +24,7 @@ Item {
   property string errorMessage: ""
   property var channels: []
   property var capabilities: ({})
+  property string deviceType: ""
   property var edgeState: ({})
   property var requestQueue: []
   property var activeRequest: null
@@ -88,9 +89,10 @@ Item {
     if (!token) { login(); return }
     runtimeState = "discovering"
     service.setHostState(host.id, runtimeState, "Discovering channels and capabilities")
-    enqueue("bootstrap", Commands.apiEnvelope(host, token, Commands.bootstrap()), function(ok, response, message) {
+    enqueue("bootstrap", Commands.apiEnvelope(host, token, Commands.bootstrap(host.username)), function(ok, response, message) {
       if (!ok) { root.handleApiFailure(message); return }
       var info = Capabilities.deviceInfo(response)
+      root.deviceType = info.type
       root.capabilities = Capabilities.normalize(response)
       root.channels = Capabilities.channels(response, host.displayName)
       var cameras = Model.logicalCameras(host, root.channels, root.capabilities, info)
@@ -320,11 +322,21 @@ Item {
         : "The camera session is not ready for recording playback."
       return false
     }
-    playerProcess.input = JSON.stringify({
+    var payload = {
       kind: "recording", hostId: host.id, address: host.address,
       transport: host.transport, tlsMode: host.tlsMode, port: host.port, token: token,
       playbackPath: String(recording.playbackPath)
-    })
+    }
+    // Home Hubs only serve recordings through an encrypted-session FLV request
+    // that needs the channel, the file's own start time, and a digest login.
+    var start = Time.deviceTimeStamp(recording.start)
+    if (deviceType === "HOMEHUB" && start) {
+      payload.hub = true
+      payload.channel = Number(recording.channel)
+      payload.start = start
+      payload.username = host.username
+    }
+    playerProcess.input = JSON.stringify(payload)
     playerProcess.running = true
     return true
   }
