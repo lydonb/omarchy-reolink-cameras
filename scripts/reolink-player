@@ -63,7 +63,13 @@ validate_controller_request() {
       and (.channel | type == "number" and floor == . and . >= 0 and . <= 63)
       and (.stream == "sub" or .stream == "main")
     elif .kind == "recording" then
-      (keys | sort) == ["address","hostId","kind","playbackPath","port","tlsMode","token","transport"]
+      (["address","hostId","kind","playbackPath","port","tlsMode","token","transport"]) as $base
+      | (keys | sort) as $keys
+      | ($keys == $base or $keys == ($base + ["channel","hub","start","username"] | sort))
+      and ((has("hub") | not) or (.hub == true
+        and (.channel | type == "number" and floor == . and . >= 0 and . <= 63)
+        and (.start | type == "string" and test("^[0-9]{14}$"))
+        and (.username | type == "string" and test("^[A-Za-z0-9._@+-]{1,64}$"))))
       and (.transport == "http" or .transport == "https")
       and (.tlsMode == "verify" or .tlsMode == "insecure")
       and (.port | type == "number" and floor == . and . >= 1 and . <= 65535)
@@ -80,7 +86,13 @@ validate_controller_request() {
 
 validate_worker_request() {
   jq -e '
-    (keys | sort) == ["kind","mediaUrl","parentPid","runDir","socket","statusFile","tlsMode","transport"]
+    (["kind","mediaUrl","parentPid","runDir","socket","statusFile","tlsMode","transport"]) as $base
+    | (keys | sort) as $keys
+    | ($keys == $base or $keys == ($base + ["logoutBody","logoutUrl"] | sort))
+    and ((has("logoutUrl") | not) or ((.logoutUrl | type == "string" and length >= 1 and length <= 16384
+        and (test("[\u0000-\u001f\u007f]") | not))
+      and (.logoutBody | type == "string" and length >= 1 and length <= 16384
+        and (test("[\u0000-\u001f\u007f]") | not))))
     and (.parentPid | type == "number" and floor == . and . > 1)
     and (.runDir | type == "string" and length >= 1 and length <= 4096 and (test("[\u0000-\u001f\u007f]") | not))
     and (.socket | type == "string" and length >= 1 and length <= 4096 and (test("[\u0000-\u001f\u007f]") | not))
@@ -97,6 +109,7 @@ worker_main() {
   validate_worker_request
   local parent_pid run_dir socket status_file kind media_url transport tls_mode
   local runtime_base runtime_dir status_tmp mpv_pid="" ipc_payload state
+  local logout_url logout_body
   parent_pid=$(jq -r '.parentPid // 0' <<<"$request")
   run_dir=$(jq -r '.runDir // ""' <<<"$request")
   socket=$(jq -r '.socket // ""' <<<"$request")
@@ -105,6 +118,8 @@ worker_main() {
   media_url=$(jq -r '.mediaUrl // ""' <<<"$request")
   transport=$(jq -r '.transport // ""' <<<"$request")
   tls_mode=$(jq -r '.tlsMode // "verify"' <<<"$request")
+  logout_url=$(jq -r '.logoutUrl // ""' <<<"$request")
+  logout_body=$(jq -r '.logoutBody // ""' <<<"$request")
   unset request
 
   runtime_base=${XDG_RUNTIME_DIR:-}
@@ -135,6 +150,16 @@ worker_main() {
     trap - EXIT INT TERM
     terminate_child "$mpv_pid"
     mpv_pid=""
+    # Free the Home Hub playback session; Hubs refuse logins once too many are open.
+    if [[ -n $logout_url ]]; then
+      local -a logout_args=(-q --silent --noproxy '*' --proto '=http,https'
+        --connect-timeout 3 --max-time 5 --request POST
+        --header 'Content-Type: application/json' --data-binary @- --config /dev/fd/3)
+      [[ $tls_mode == insecure ]] && logout_args+=(--insecure)
+      printf '%s' "$logout_body" | curl "${logout_args[@]}" 3<<<"url = \"$logout_url\"" \
+        >/dev/null 2>&1 || true
+      logout_url="" logout_body=""
+    fi
     rm -f -- "$socket" "$socket.verified" "$status_file" "$status_tmp"
     rmdir -- "$run_dir" 2>/dev/null || true
   }
@@ -258,6 +283,80 @@ cleanup_controller() {
 trap cleanup_controller EXIT
 trap 'exit 143' INT TERM
 
+md5hex() { printf '%s' "$1" | md5sum | cut -d' ' -f1; }
+
+# Home Hubs serve recordings only to a digest-authenticated session whose
+# requests carry an AES-CFB `encrypt` counter (the Reolink web client scheme).
+# Sets media_url, logout_url and logout_body, or fails.
+hub_playback() {
+  local base="${transport}://${address}:${port}" login_uri="cgi-bin/api.cgi?cmd=Login"
+  local -a curl_args=(-q --silent --noproxy '*' --proto '=http,https'
+    --connect-timeout 3 --max-time 10 --request POST --header 'Content-Type: application/json')
+  [[ $tls_mode == insecure ]] && curl_args+=(--insecure)
+  local header realm qop nonce nc cnonce m h response key iv body reply plain token count encoded_path
+  header=$(curl "${curl_args[@]}" --dump-header - --output /dev/null \
+    --data '[{"cmd":"Login","action":0,"param":{"Version":1}}]' "$base/$login_uri" 2>/dev/null) \
+    || fail "hub_session_failed" "Home Hub did not answer the playback login."
+  realm=$(sed -nE 's/.*[ ,]realm="([^"]*)".*/\1/p' <<<"$header" | head -n 1)
+  qop=$(sed -nE 's/.*[ ,]qop="([^"]*)".*/\1/p' <<<"$header" | head -n 1)
+  nonce=$(sed -nE 's/.*[ ,]nonce="([^"]*)".*/\1/p' <<<"$header" | head -n 1)
+  nc=$(sed -nE 's/.*[ ,]nc="([^"]*)".*/\1/p' <<<"$header" | head -n 1)
+  [[ $realm =~ ^[A-Za-z0-9._-]{1,64}$ && $qop =~ ^[a-z]{1,16}$ && $nonce =~ ^[A-Za-z0-9]{1,128}$ \
+    && $nc =~ ^[0-9A-Fa-f]{1,16}$ ]] \
+    || fail "hub_session_failed" "Home Hub digest challenge was not understood."
+  password=""
+  lookup_password
+  cnonce=$(openssl rand -hex 24)
+  m=$(md5hex "$username:$realm:$password")
+  h=$(md5hex "POST:$login_uri")
+  response=$(md5hex "$m:$nonce:$nc:$cnonce:$qop:$h")
+  key=$(md5hex "$nonce-$password-$cnonce"); key=${key:0:16}; key=${key^^}
+  iv=$(md5hex "webapp-$cnonce-$password-$nonce-$username"); iv=${iv:0:16}; iv=${iv^^}
+  unset password m
+  hub_key_hex=$(printf '%s' "$key" | od -An -tx1 | tr -d ' \n')
+  hub_iv_hex=$(printf '%s' "$iv" | od -An -tx1 | tr -d ' \n')
+  unset key iv
+  body=$(jq -nc --arg u "$username" --arg realm "$realm" --arg uri "$login_uri" --arg nonce "$nonce" \
+    --arg nc "$nc" --arg cnonce "$cnonce" --arg qop "$qop" --arg response "$response" \
+    '[{cmd:"Login",action:0,param:{Version:1,Digest:{UserName:$u,Realm:$realm,Method:"POST",Uri:$uri,
+      Nonce:$nonce,Nc:$nc,Cnonce:$cnonce,Qop:$qop,Response:$response}}}]')
+  reply=$(printf '%s' "$body" | curl "${curl_args[@]}" --data-binary @- "$base/$login_uri" 2>/dev/null) \
+    || fail "hub_session_failed" "Home Hub playback login failed."
+  plain=$(hub_decrypt "$reply") \
+    || fail "hub_session_failed" "Home Hub refused the playback login (too many open sessions?)."
+  token=$(jq -r '.[0].value.Token.name // empty' <<<"$plain" 2>/dev/null) || token=""
+  count=$(jq -r '.[0].value.Token.checkBasic // empty' <<<"$plain" 2>/dev/null) || count=""
+  [[ $token =~ ^[A-Za-z0-9._~-]{1,256}$ && $count =~ ^[0-9]{1,9}$ ]] \
+    || fail "hub_session_failed" "Home Hub playback login returned no usable session."
+  unset plain reply body
+
+  encoded_path=$(printf '%s' "$playback_path" | jq -Rsr @uri)
+  encoded_path=${encoded_path//%2F//}
+  media_url="${base}/cgi-bin/api.cgi?cmd=Playback&channel=${channel}&source=${encoded_path}&start=${start}&type=0&seek=0&token=${token}&encrypt=$(hub_encrypt "countId=0&checkNum=$((count + 1))" | jq -Rsr @uri)"
+  # API calls need the base64 `encrypt` value raw, exactly as the Reolink web client
+  # sends it; a percent-encoded value is rejected (rspCode -104). Slot 5 is unused so far,
+  # and each slot counts from checkBasic on its own.
+  logout_url="${base}/cgi-bin/api.cgi?token=${token}&encrypt=$(hub_encrypt "countId=5&checkNum=$((count + 1))&cmd=Logout")"
+  logout_body=$(hub_encrypt '[{"cmd":"Logout","action":0,"param":{}}]')
+  unset hub_key_hex hub_iv_hex token
+}
+
+# AES-128-CFB, zero padded with at least one NUL byte, base64 encoded.
+hub_encrypt() {
+  local text="$1" pad
+  pad=$((16 - ${#text} % 16))
+  { printf '%s' "$text"; head -c "$pad" /dev/zero; } \
+    | openssl enc -aes-128-cfb -K "$hub_key_hex" -iv "$hub_iv_hex" -nopad | base64 -w0
+}
+
+hub_decrypt() {
+  printf '%s' "$1" | base64 -d 2>/dev/null \
+    | openssl enc -d -aes-128-cfb -K "$hub_key_hex" -iv "$hub_iv_hex" -nopad 2>/dev/null | tr -d '\0'
+}
+
+logout_url=""
+logout_body=""
+
 case "$kind" in
   live)
     address=$(jq -r '.address // ""' <<<"$request")
@@ -307,8 +406,16 @@ case "$kind" in
       && $playback_path != *'//'* && $playback_path != *'/./'* \
       && $playback_path != *'/../'* && $playback_path != */. && $playback_path != */.. ]] \
       || fail "invalid_playback_path" "Recording path is invalid."
-    encoded_path=$(printf '%s' "$playback_path" | jq -Rsr @uri)
-    media_url="${transport}://${address}:${port}/cgi-bin/api.cgi?cmd=Playback&source=${encoded_path}&token=${token}"
+    if [[ $(jq -r '.hub // false' <<<"$request") == true ]]; then
+      channel=$(jq -r '.channel' <<<"$request")
+      start=$(jq -r '.start' <<<"$request")
+      username=$(jq -r '.username' <<<"$request")
+      hub_playback
+      unset start username
+    else
+      encoded_path=$(printf '%s' "$playback_path" | jq -Rsr @uri)
+      media_url="${transport}://${address}:${port}/cgi-bin/api.cgi?cmd=Playback&source=${encoded_path}&token=${token}"
+    fi
     unset token encoded_path playback_path
     ;;
 
@@ -320,9 +427,11 @@ worker_request=$(jq -cn \
   --argjson parentPid "$$" --arg runDir "$run_dir" --arg socket "$socket" \
   --arg statusFile "$status_file" --arg kind "$kind" --arg mediaUrl "$media_url" \
   --arg transport "$transport" --arg tlsMode "$tls_mode" \
+  --arg logoutUrl "$logout_url" --arg logoutBody "$logout_body" \
   '{parentPid:$parentPid,runDir:$runDir,socket:$socket,statusFile:$statusFile,
-    kind:$kind,mediaUrl:$mediaUrl,transport:$transport,tlsMode:$tlsMode}')
-unset media_url
+    kind:$kind,mediaUrl:$mediaUrl,transport:$transport,tlsMode:$tlsMode}
+   + (if $logoutUrl != "" then {logoutUrl:$logoutUrl,logoutBody:$logoutBody} else {} end)')
+unset media_url logout_url logout_body
 printf '%s\n' "$worker_request" | /usr/bin/bash "$0" --worker >/dev/null 2>&1 &
 worker_pid=$!
 unset worker_request

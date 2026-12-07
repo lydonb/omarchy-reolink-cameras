@@ -84,7 +84,7 @@ assert_error_code "$(jq -c '. + {operation:"login",username:"malformed"}' <<<"$b
 
 api=$(jq -c '. + {operation:"api",token:"SAFE_SESSION_TOKEN",body:[
   {cmd:"GetDevInfo",action:0,param:{}},
-  {cmd:"GetAbility",action:0,param:{}},
+  {cmd:"GetAbility",action:0,param:{User:{userName:"admin"}}},
   {cmd:"GetChannelstatus",action:0,param:{}},
   {cmd:"GetNetPort",action:0,param:{}},
   {cmd:"GetEnc",action:0,param:{channel:0}}
